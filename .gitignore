@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+*.ledger.jsonl
+claims.jsonl
+snapshot.md
+review*.md
+*.db
+.venv/
