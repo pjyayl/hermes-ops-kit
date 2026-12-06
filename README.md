@@ -32,7 +32,7 @@ No cloud dependency; everything reads local state read-only.
 - 时区默认本机，可用环境变量 `OPS_TZ_OFFSET`（小时，如 `8`）覆盖
 
 ```bash
-git clone https://github.com/<you>/hermes-ops-kit.git
+git clone https://github.com/pjyayl/hermes-ops-kit.git
 cd hermes-ops-kit
 python tests/smoke_test.py          # 三个工具各跑一遍，应全绿
 ```
