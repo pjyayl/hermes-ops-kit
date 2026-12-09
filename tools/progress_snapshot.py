@@ -41,6 +41,17 @@ KANBAN_DB = os.path.join(HOME, "kanban.db")
 ACTIVE_STATES = {"pending", "dispatched", "running", "claimed", "in_progress"}
 DONE_STATES = {"completed", "failed", "cancelled", "canceled", "timed_out", "delivered"}
 
+# 交付物识别：只认「写文件」类工具名。不同框架命名不同（write/write_file/edit/patch），
+# 所以做成可配置：OPS_DELIVER_TOOLS="write_file,patch" 之类。
+DELIVER_TOOLS = {
+    t.strip() for t in (
+        os.environ.get("OPS_DELIVER_TOOLS")
+        or "write_file,patch,kanban_attach,write,edit"
+    ).split(",")
+    if t.strip()
+}
+
+
 
 def _ro(path: str) -> sqlite3.Connection | None:
     if not os.path.exists(path):
@@ -91,7 +102,7 @@ def _child_files(db: sqlite3.Connection, sid: str) -> list[str]:
         for c in calls:
             fn = (c.get("function") or {}) if isinstance(c, dict) else {}
             name = fn.get("name")
-            if name not in ("write_file", "patch", "kanban_attach"):
+            if name not in DELIVER_TOOLS:
                 continue
             try:
                 args = json.loads(fn.get("arguments") or "{}")
@@ -130,11 +141,14 @@ def _child_errors(db: sqlite3.Connection, sid: str) -> int:
 
 
 def _is_helper(path: str) -> bool:
-    """临时脚本 / 中间产物：不算交付物，但数量本身是信息（脚本迭代次数）。"""
+    """临时脚本 / 中间产物：只按所在目录判断，不按后缀。
+
+    早期按 .py/.log/.json/.txt/.csv 一刀切，会把真实数据交付物（报告 json、对账 csv）
+    误判成临时件，正好丢掉最该报的那一类。scratch/tmp 目录外的文件一律算交付物。
+    """
     p = path.replace("\\", "/").lower()
     return ("/cache/scratch/" in p or "/temp/" in p or "/tmp/" in p
-            or p.endswith(".py") or p.endswith(".log") or p.endswith(".json")
-            or p.endswith(".txt") or p.endswith(".csv"))
+            or p.startswith(("temp/", "tmp/")))
 
 
 def _last_action(db: sqlite3.Connection, sid: str) -> str:
@@ -246,23 +260,27 @@ def collect(hours: int, session_filter: str | None) -> list[str]:
 
     # kanban 未完结
     kb = _ro(KANBAN_DB)
-    if kb is not None:
-        try:
-            rows = kb.execute(
-                "select id,title,status,assignee,created_at,started_at,completed_at "
-                "from tasks where status not in ('done','archived') order by created_at desc limit 20"
-            ).fetchall()
-        except sqlite3.Error:
-            rows = []
-        if rows:
-            lines.append("## Kanban 未完结卡")
-            for tid, title, status, assignee, c, s, comp in rows:
-                lines.append(f"  - [{status}] {tid[:8]} {str(title)[:70]} | assignee={assignee or '-'} | 起 {_ts(c)} 用时 {_dur(s, comp)}")
-            lines.append("")
-    else:
-        lines.append(f"⚠ 读不到 {KANBAN_DB}")
-
-    db.close()
+    try:
+        if kb is not None:
+            try:
+                rows = kb.execute(
+                    "select id,title,status,assignee,created_at,started_at,completed_at "
+                    "from tasks where status not in ('done','archived') order by created_at desc limit 20"
+                ).fetchall()
+            except sqlite3.Error:
+                rows = []
+            if rows:
+                lines.append("## Kanban 未完结卡")
+                for tid, title, status, assignee, c, s, comp in rows:
+                    lines.append(f"  - [{status}] {tid[:8]} {str(title)[:70]} | assignee={assignee or '-'} | 起 {_ts(c)} 用时 {_dur(s, comp)}")
+                lines.append("")
+        else:
+            lines.append(f"⚠ 读不到 {KANBAN_DB}")
+    finally:
+        # 两个连接都要关：只读连接长期不关，会把 -shm/-wal 与句柄留在库里
+        if kb is not None:
+            kb.close()
+        db.close()
     return lines
 
 

@@ -40,17 +40,19 @@ python tests/smoke_test.py          # 三个工具各跑一遍，应全绿
 ## 1. claim_ledger.py —— 数字记账与冲突检测
 
 ```bash
-# 两个来源各自取证，记进同一个 key
-python tools/claim_ledger.py record --ledger claims.jsonl \
+# 两个来源各自取证，记进同一个 key（--ledger 放在子命令前或后都接受）
+python tools/claim_ledger.py --ledger claims.jsonl record \
     --key "系统效率" --value "23.2%" --source "datasheet.pdf p.4" --agent A
-python tools/claim_ledger.py record --ledger claims.jsonl \
+python tools/claim_ledger.py --ledger claims.jsonl record \
     --key "系统效率" --value "23.4%" --source "quote.xlsx 行12" --agent B
 
-python tools/claim_ledger.py check --ledger claims.jsonl     # 冲突退出码 1
-python tools/claim_ledger.py packet --ledger claims.jsonl --out review.md
+python tools/claim_ledger.py --ledger claims.jsonl check      # 冲突退出码 1，坏行退出码 2
+python tools/claim_ledger.py --ledger claims.jsonl packet --out review.md
 ```
 
 `check` 遇到同 key 不同值只报冲突、**不裁决**——回源裁决是人的事，取平均或先到先得都会把错误固化。  
+`check` 的坏行（JSON 坏了、缺 `key`/`value`）不再静默跳过：逐行报行号、转存到 `claims.jsonl.rejected`、退出码 2。少了一条就不该报"无冲突"。  
+`23.2%` 与 `23.20%` 这类只差写法的值归入"疑似同一值"，不和真冲突混排；缺出处的 claim 逐条列出（不是同 key 全缺才报）。
 `packet` 生成给独立复核代理的提示词：**只给结论和出处，不给推理过程**。看过原推理的复核者会被锚定，只会替对方背书；只给结论，它才必须自己打开原件逐位比对小数点和单位。
 
 ## 2. correction_router.py —— 纠正落库
@@ -75,7 +77,7 @@ python tools/progress_snapshot.py --hours 6
 python tools/progress_snapshot.py --hours 24 --out snapshot.md
 ```
 
-输出每个后台批次的状态、耗时、子代理数量，以及**从 `tool_calls` 里抽出的写文件路径**——模型自述"已生成三份报告"不算数，只有调用记录里的路径才算交付物。临时脚本（scratch 里的 `.py`/`.log`/`.json`）单独计数，不混进交付物。
+输出每个后台批次的状态、耗时、子代理数量，以及**从 `tool_calls` 里抽出的写文件路径**——模型自述"已生成三份报告"不算数，只有调用记录里的路径才算交付物。临时件按目录识别（`scratch`/`temp`/`tmp` 内），不按后缀——按 `.json`/`.csv` 一刀切会把真实数据产物丢掉。工具名可配置：`OPS_DELIVER_TOOLS="write_file,patch"`。
 
 报错计数剔除了 `"error": null` 这类正常返回，否则成功结果也会被算成失败。
 
@@ -90,7 +92,7 @@ python tools/progress_snapshot.py --hours 24 --out snapshot.md
 - **只读打开数据库**：一律 `sqlite3.connect(f"file:{path}?mode=ro", uri=True)`。抢锁会和正在跑的 agent 打架，宁可读不到也不要写坏。
 - **不猜、不补**：读不到库就明说"读不到"，不用空表冒充"没有任务"。
 - **冲突不自动裁决**：工具只负责把矛盾摆到桌面上。
-- **退出码有意义**：`check` 有冲突返回 1，可以直接接进 CI 或 pre-commit。
+- **退出码有意义**：`check` 有冲突返回 1、有坏行返回 2（数据不完整时"无冲突"不可信），可直接接进 CI 或 pre-commit。
 
 ## License
 

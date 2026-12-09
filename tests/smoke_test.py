@@ -3,12 +3,17 @@
 
 覆盖的是「工具该有的行为」，不是「工具能跑起来」：
   - claim_ledger  同 key 不同值必须报冲突且退出码 1；packet 不含推理链
+  - claim_ledger  坏行/缺字段不能被静默吞掉；格式差异不能算冲突；缺出处逐条报
+  - README 里的示例命令必须能照抄执行
   - correction_router  落库写出 q/r/e/o；补丁 old_string 不唯一时必须拒改
-  - progress_snapshot  没有状态库时给明确提示，不能崩
+  - progress_snapshot  没有状态库时给明确提示，不能崩；临时件按目录判定
 """
 from __future__ import annotations
 
+import json
 import os
+import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -65,6 +70,87 @@ def test_claim_ledger(tmp: str) -> None:
     check("ledger 不存在时不崩", r.returncode == 0 and "空" in r.stdout, r.stdout)
 
 
+def test_claim_ledger_integrity(tmp: str) -> None:
+    """坏行不能消失、缺字段不能崩、格式差异不能算冲突、缺出处要逐条报。"""
+    ledger = os.path.join(tmp, "bad.jsonl")
+    with open(ledger, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps({"ts": "x", "key": "容量", "value": "100kW",
+                             "source": "a.pdf", "agent": "A"}, ensure_ascii=False) + "\n")
+        fh.write('{"ts":"x","key":"容量","value":"120kW","source":"b.pdf","agent":"B"\n')
+    r = run("claim_ledger.py", "--ledger", ledger, "check", home=tmp)
+    check("坏行 -> 退出码 2", r.returncode == 2, f"rc={r.returncode} {r.stdout}{r.stderr}")
+    check("坏行报出行号", "行 2" in r.stderr, r.stderr)
+    rej = ledger + ".rejected"
+    body = open(rej, encoding="utf-8").read() if os.path.exists(rej) else ""
+    check("坏行转存 .rejected", "120kW" in body, r.stderr)
+
+    ledger2 = os.path.join(tmp, "nokey.jsonl")
+    with open(ledger2, "w", encoding="utf-8") as fh:
+        fh.write('{"ts":"x","value":"9"}\n')
+    r = run("claim_ledger.py", "--ledger", ledger2, "check", home=tmp)
+    check("缺字段不抛 traceback", "Traceback" not in (r.stdout + r.stderr) and r.returncode == 2,
+          r.stderr)
+
+    ledger3 = os.path.join(tmp, "fmt.jsonl")
+    with open(ledger3, "w", encoding="utf-8") as fh:
+        for v, a in (("23.2%", "A"), ("23.20%", "B")):
+            fh.write(json.dumps({"key": "效率", "value": v, "source": "s", "agent": a},
+                                ensure_ascii=False) + "\n")
+    r = run("claim_ledger.py", "--ledger", ledger3, "check", home=tmp)
+    check("格式差异不算冲突", r.returncode == 0 and "疑似同一值" in r.stdout, r.stdout)
+
+    ledger4 = os.path.join(tmp, "src.jsonl")
+    with open(ledger4, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps({"key": "容量", "value": "100kW", "source": "a.pdf", "agent": "A"},
+                            ensure_ascii=False) + "\n")
+        fh.write(json.dumps({"key": "容量", "value": "100kW", "source": "", "agent": "B"},
+                            ensure_ascii=False) + "\n")
+    r = run("claim_ledger.py", "--ledger", ledger4, "check", home=tmp)
+    check("缺出处逐条报出", "缺出处的 claim 1 条" in r.stdout and "agent=B" in r.stdout, r.stdout)
+
+    r = run("claim_ledger.py", "record", "--ledger", os.path.join(tmp, "order.jsonl"),
+            "--key", "k", "--value", "1", home=tmp)
+    check("--ledger 可放在子命令后", r.returncode == 0, r.stderr)
+
+
+def test_readme_examples(tmp: str) -> None:
+    """README 里的命令必须能照抄执行 —— 曾因 --ledger 位置错误首条就失败。"""
+    text = open(os.path.join(ROOT, "README.md"), encoding="utf-8").read()
+    cmds = []
+    for block in re.findall(r"```bash\n(.*?)```", text, re.S):
+        for line in block.replace("\\\n", " ").splitlines():
+            line = line.strip()
+            if line.startswith("python tools/claim_ledger.py"):
+                cmds.append(line)
+    check("README 含 claim_ledger 示例", len(cmds) >= 3, str(cmds))
+    for line in cmds:
+        # 去掉行尾注释，再按 shell 规则切参数（值里有空格要保留）
+        bare = re.split(r"\s+#", line, maxsplit=1)[0].strip()
+        argv = shlex.split(bare[len("python tools/claim_ledger.py"):])
+        argv = [
+            a.replace("claims.jsonl", os.path.join(tmp, "readme.jsonl"))
+             .replace("review.md", os.path.join(tmp, "readme_review.md"))
+            for a in argv
+        ]
+        r = run("claim_ledger.py", *argv, home=tmp)
+        bad = r.returncode == 2 or "unrecognized" in r.stderr or "required" in r.stderr
+        check(f"README 示例可执行: {line[:56]}", not bad, (r.stderr or r.stdout)[:200])
+
+
+def test_helper_detection() -> None:
+    """临时件按目录判定，不按后缀：报告 json / 对账 csv 必须算交付物。"""
+    sys.path.insert(0, TOOLS)
+    try:
+        import progress_snapshot as ps
+    finally:
+        sys.path.pop(0)
+    check("报告 json 算交付物", ps._is_helper("D:/work/审核报告.json") is False, "")
+    check("对账 csv 算交付物", ps._is_helper("D:/work/差异.csv") is False, "")
+    check("scratch 内脚本算临时件",
+          ps._is_helper("C:/Users/x/AppData/Local/hermes/cache/scratch/a.py") is True, "")
+    check("交付工具名可配置", "write_file" in ps.DELIVER_TOOLS, str(sorted(ps.DELIVER_TOOLS)))
+
+
 def test_correction_router(tmp: str) -> None:
     skill_dir = os.path.join(tmp, "skills", "demo-skill")
     os.makedirs(skill_dir, exist_ok=True)
@@ -110,6 +196,9 @@ def test_progress_snapshot(tmp: str) -> None:
 def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         test_claim_ledger(tmp)
+        test_claim_ledger_integrity(tmp)
+        test_readme_examples(tmp)
+        test_helper_detection()
         test_correction_router(tmp)
         test_progress_snapshot(tmp)
     ok = sum(1 for c, _ in results if c)
